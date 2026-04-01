@@ -1,0 +1,5 @@
+.env
+.qoder/
+__pycache__/
+*.db
+start.bat
