@@ -1,1 +1,1 @@
-# promobot
+# dimerpromo
