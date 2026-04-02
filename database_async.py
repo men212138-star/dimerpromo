@@ -79,6 +79,27 @@ class Database:
                 )
             ''')
             
+            # Majburiy kanallar jadvali
+            await conn.execute('''
+                CREATE TABLE IF NOT EXISTS mandatory_channels (
+                    channel_id INTEGER PRIMARY KEY,
+                    title TEXT,
+                    url TEXT,
+                    is_request_based INTEGER DEFAULT 0,
+                    added_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            ''')
+            
+            # Zayavka tashlaganlar jadvali
+            await conn.execute('''
+                CREATE TABLE IF NOT EXISTS join_requests (
+                    user_id INTEGER,
+                    channel_id INTEGER,
+                    timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (user_id, channel_id)
+                )
+            ''')
+            
             # Super admin parolini o'rnatish (bir martalik)
             async with conn.execute("SELECT COUNT(*) FROM super_admin") as cursor:
                 count = await cursor.fetchone()
@@ -245,6 +266,13 @@ class Database:
             
             # Foydalanuvchi ma'lumotlari
             user = await self.get_user(user_id)
+            
+            if user is None:
+                return {
+                    'promo_points': 0,
+                    'referrals_count': 0,
+                    'bulldrop_username': None
+                }
             
             return {
                 'promo_points': user['promo_points'],
@@ -459,3 +487,62 @@ class Database:
         except Exception as e:
             print(f"Error removing points: {e}")
             return False
+
+    # ==================== OBUna VA KANALLAR ====================
+    
+    async def add_mandatory_channel(self, channel_id: int, title: str, url: str, is_request_based: bool = False) -> bool:
+        """Majburiy kanal qo'shish"""
+        try:
+            async with aiosqlite.connect(self.db_path) as conn:
+                await conn.execute('''
+                    INSERT OR REPLACE INTO mandatory_channels (channel_id, title, url, is_request_based)
+                    VALUES (?, ?, ?, ?)
+                ''', (channel_id, title, url, 1 if is_request_based else 0))
+                await conn.commit()
+                return True
+        except Exception as e:
+            print(f"Error adding mandatory channel: {e}")
+            return False
+            
+    async def remove_mandatory_channel(self, channel_id: int) -> bool:
+        """Majburiy kanalni o'chirish"""
+        try:
+            async with aiosqlite.connect(self.db_path) as conn:
+                await conn.execute('DELETE FROM mandatory_channels WHERE channel_id = ?', (channel_id,))
+                await conn.commit()
+                return True
+        except Exception as e:
+            print(f"Error removing mandatory channel: {e}")
+            return False
+            
+    async def get_mandatory_channels(self) -> List[Dict]:
+        """Barcha majburiy kanallarni olish"""
+        async with aiosqlite.connect(self.db_path) as conn:
+            conn.row_factory = aiosqlite.Row
+            async with conn.execute('SELECT * FROM mandatory_channels ORDER BY added_at DESC') as cursor:
+                rows = await cursor.fetchall()
+                return [dict(row) for row in rows]
+                
+    async def add_join_request(self, user_id: int, channel_id: int) -> bool:
+        """Kanalga qo'shilish so'rovini saqlash"""
+        try:
+            async with aiosqlite.connect(self.db_path) as conn:
+                await conn.execute('''
+                    INSERT OR IGNORE INTO join_requests (user_id, channel_id)
+                    VALUES (?, ?)
+                ''', (user_id, channel_id))
+                await conn.commit()
+                return True
+        except Exception as e:
+            print(f"Error adding join request: {e}")
+            return False
+            
+    async def has_join_request(self, user_id: int, channel_id: int) -> bool:
+        """Foydalanuvchi do'stlashish (qo'shilish) so'rovi tashlaganligini tekshirish"""
+        async with aiosqlite.connect(self.db_path) as conn:
+            async with conn.execute('''
+                SELECT 1 FROM join_requests WHERE user_id = ? AND channel_id = ?
+            ''', (user_id, channel_id)) as cursor:
+                result = await cursor.fetchone()
+                return result is not None
+

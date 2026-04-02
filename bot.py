@@ -3,12 +3,15 @@ import logging
 from aiogram import Bot, Dispatcher, Router, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.aiohttp import AiohttpSession
-from aiogram.types import Message, CallbackQuery, ReplyKeyboardMarkup, KeyboardButton, ReplyKeyboardRemove
+from aiogram.types import Message, CallbackQuery, ReplyKeyboardMarkup, KeyboardButton, ReplyKeyboardRemove, ChatJoinRequest
 from aiogram.filters import Command, CommandStart, StateFilter
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.context import FSMContext
 from aiogram.utils.keyboard import InlineKeyboardBuilder, ReplyKeyboardBuilder
 from aiogram.enums import ParseMode
+from aiogram import BaseMiddleware
+from typing import Callable, Dict, Any, Awaitable
+from aiogram.types import TelegramObject
 import os
 from dotenv import load_dotenv
 
@@ -27,7 +30,8 @@ ADMIN_ID = int(os.getenv("ADMIN_ID"))
 SUPER_ADMIN_PASSWORD = os.getenv("SUPER_ADMIN_PASSWORD")
 
 # Database obyekti
-db = Database()
+db_path = os.getenv("DATABASE_PATH", "gofur.db")
+db = Database(db_path)
 
 # Router yaratish
 router = Router()
@@ -44,6 +48,70 @@ class AdminStates(StatesGroup):
     waiting_for_broadcast_message = State()
     waiting_for_promo_code = State()
     waiting_for_super_password = State()
+    waiting_for_channel_forward = State()
+    waiting_for_channel_type = State()
+    waiting_for_channel_link = State()
+
+# Middlware for subscription checking
+class SubscriptionMiddleware(BaseMiddleware):
+    async def __call__(
+        self,
+        handler: Callable[[TelegramObject, Dict[str, Any]], Awaitable[Any]],
+        event: TelegramObject,
+        data: Dict[str, Any]
+    ) -> Any:
+        user = data.get("event_from_user")
+        if not user:
+            return await handler(event, data)
+            
+        user_id = user.id
+        
+        # Obuna tekshiruvini callback query va message uchun qilamiz
+        if isinstance(event, (Message, CallbackQuery)):
+            # Agar start yoki check_subs bo'lsa o'tkazib yubormaymiz, faqat check_subs ni maxsus ko'ramiz
+            if isinstance(event, CallbackQuery) and event.data == "check_subs":
+                return await handler(event, data)
+                
+            bot: Bot = data.get("bot")
+            
+            # Adminlar uchun tekshirmaymiz
+            if user_id == int(os.getenv("ADMIN_ID")) or await db.is_super_admin(user_id) or await db.is_admin(user_id):
+                return await handler(event, data)
+                
+            channels = await db.get_mandatory_channels()
+            if not channels:
+                return await handler(event, data)
+                
+            missing_channels = []
+            
+            for ch in channels:
+                if ch['is_request_based']:
+                    has_req = await db.has_join_request(user_id, ch['channel_id'])
+                    if has_req: continue
+                    
+                try:
+                    member = await bot.get_chat_member(ch['channel_id'], user_id)
+                    if member.status in ['left', 'kicked']:
+                        missing_channels.append(ch)
+                except Exception as e:
+                    pass
+                    
+            if missing_channels:
+                builder = InlineKeyboardBuilder()
+                for ch in missing_channels:
+                    builder.button(text=ch['title'], url=ch['url'])
+                builder.button(text="✅ Obunani tekshirish", callback_data="check_subs")
+                builder.adjust(1)
+                
+                text = "🛑 <b>Botdan foydalanish uchun quyidagi kanallarga obuna bo'lishingiz kerak:</b>"
+                if isinstance(event, Message):
+                    await event.answer(text, reply_markup=builder.as_markup(), parse_mode=ParseMode.HTML)
+                else:
+                    await event.message.answer(text, reply_markup=builder.as_markup(), parse_mode=ParseMode.HTML)
+                    await event.answer()
+                return # To'xtatamiz
+                
+        return await handler(event, data)
 
 # Keyboard yaratuvchilar
 def create_main_keyboard(is_admin=False):
@@ -61,7 +129,18 @@ def create_admin_menu():
     builder.button(text="👥 Foydalanuvchilar", callback_data="users_list")
     builder.button(text="👮 Admin boshqaruvi", callback_data="manage_admins")
     builder.button(text="📢 Xabar yuborish (Broadcast)", callback_data="broadcast")
+    builder.button(text="📢 Majburiy kanallar", callback_data="manage_channels")
     builder.adjust(1)
+    return builder.as_markup()
+
+def create_cancel_keyboard():
+    builder = ReplyKeyboardBuilder()
+    builder.button(text="❌ Bekor qilish")
+    return builder.as_markup(resize_keyboard=True)
+
+def create_cancel_inline():
+    builder = InlineKeyboardBuilder()
+    builder.button(text="❌ Bekor qilish", callback_data="cancel_action")
     return builder.as_markup()
 
 def create_back_button():
@@ -76,10 +155,68 @@ def create_super_admin_menu():
     builder.button(text="👥 Foydalanuvchilar", callback_data="users_list")
     builder.button(text="👮 Admin boshqaruvi", callback_data="manage_admins")
     builder.button(text="📢 Habar yuborish", callback_data="broadcast")
-    builder.adjust(1, 1, 1, 1, 1)
+    builder.button(text="📢 Majburiy kanallar", callback_data="manage_channels")
+    builder.adjust(1, 1, 1, 1, 1, 1)
     return builder.as_markup()
 
+# ==================== MAXSUS EVENTLAR ====================
+@router.chat_join_request()
+async def join_request_handler(update: ChatJoinRequest):
+    await db.add_join_request(update.from_user.id, update.chat.id)
+
+@router.callback_query(F.data == "cancel_action", StateFilter("*"))
+async def cancel_inline_action(callback: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await callback.message.delete()
+    is_admin = callback.from_user.id == int(os.getenv("ADMIN_ID")) or await db.is_admin(callback.from_user.id)
+    await callback.message.answer("❌ Harakat bekor qilindi.", reply_markup=create_main_keyboard(is_admin))
+    await callback.answer()
+
+@router.message(F.text == "❌ Bekor qilish", StateFilter("*"))
+async def cancel_keyboard_action(message: Message, state: FSMContext):
+    await state.clear()
+    is_admin = message.from_user.id == int(os.getenv("ADMIN_ID")) or await db.is_admin(message.from_user.id)
+    await message.answer("❌ Harakat bekor qilindi.", reply_markup=create_main_keyboard(is_admin))
+
 # ==================== FOYDALANUVCHI HANDLERLARI ====================
+
+@router.callback_query(F.data == "check_subs")
+async def process_check_subs(callback: CallbackQuery, bot: Bot):
+    # Subscription checking middleware will let this pass. We just reply manually to refresh.
+    # To refresh properly, we run a check logic
+    user_id = callback.from_user.id
+    channels = await db.get_mandatory_channels()
+    missing_channels = []
+    
+    for ch in channels:
+        if ch['is_request_based']:
+            has_req = await db.has_join_request(user_id, ch['channel_id'])
+            if has_req: continue
+        try:
+            member = await bot.get_chat_member(ch['channel_id'], user_id)
+            if member.status in ['left', 'kicked']:
+                missing_channels.append(ch)
+        except Exception:
+            pass
+            
+    if missing_channels:
+        await callback.answer("❌ Hali barcha kanallarga obuna bo'lmadingiz!", show_alert=True)
+    else:
+        await callback.answer("✅ Rahmat! Obuna tasdiqlandi.", show_alert=True)
+        await callback.message.delete()
+        is_admin = user_id == int(os.getenv("ADMIN_ID")) or await db.is_admin(user_id)
+        first_name = callback.from_user.first_name
+        text = f"""💎 <b>Xush kelibsiz, {first_name}!</b>
+    
+<b>DimerPromoBot</b> orqali Bulldrop platformasi uchun promo kodlar oling.
+
+🚀 <b>Bizning imkoniyatlar:</b>
+• 👥 Do'stlarni taklif qiling va ball to'plang
+• 🎁 To'plangan ballarni promo kodga almashtiring
+• 📊 O'z natijalaringizni kuzatib boring
+
+<i>Tugmalardan birini tanlang 👇</i>"""
+        await callback.message.answer(text, reply_markup=create_main_keyboard(is_admin), parse_mode=ParseMode.HTML)
 
 @router.message(CommandStart())
 async def cmd_start(message: Message, state: FSMContext):
@@ -118,7 +255,7 @@ async def cmd_start(message: Message, state: FSMContext):
     
     text = f"""💎 <b>Xush kelibsiz, {first_name}!</b>
     
-<b>RazanPromoBot</b> orqali Bulldrop platformasi uchun promo kodlar oling.
+<b>DimerPromoBot</b> orqali Bulldrop platformasi uchun promo kodlar oling.
 
 🚀 <b>Bizning imkoniyatlar:</b>
 • 👥 Do'stlarni taklif qiling va ball to'plang
@@ -150,7 +287,7 @@ async def show_referral_link_msg(message: Message):
     user = await db.get_user(message.from_user.id)
     if not user: return
     
-    link = f"https://t.me/RazanPromo_Bot?start={user['referral_code']}"
+    link = f"https://t.me/DimerPromoBot?start={user['referral_code']}"
     
     text = f"""📢 <b>Sizning referral havolangiz:</b>
 
@@ -312,7 +449,6 @@ async def cmd_admin(message: Message):
     is_admin = user_id == ADMIN_ID or await db.is_admin(user_id)
     
     if not is_admin:
-        await message.answer("")
         return
     
     is_super = await db.is_super_admin(user_id)
@@ -332,6 +468,15 @@ async def process_super_password(message: Message, state: FSMContext):
     else:
         await message.answer("❌ <b>Noto'g'ri parol!</b>")
     await state.clear()
+
+@router.callback_query(F.data == "admin_stats")
+async def show_admin_stats(callback: CallbackQuery):
+    stats = await db.get_total_stats()
+    text = f"""📊 <b>Umumiy statistika:</b>
+    
+👥 Jami foydalanuvchilar: <b>{stats['total_users']}</b>
+💰 Jami to'plangan ballar: <b>{stats['total_points']}</b>
+🔗 O'rtacha chaqirilgan do'stlar: <b>{stats.get('avg_referrals', 0)}</b>"""
 
     builder = InlineKeyboardBuilder()
     builder.button(text="⬅️ Ortga", callback_data="back_to_admin")
@@ -376,7 +521,7 @@ async def pending_requests(callback: CallbackQuery, state: FSMContext):
 async def approve_request(callback: CallbackQuery, state: FSMContext):
     request_id = int(callback.data.split("_")[1])
     await state.update_data(approving_request_id=request_id)
-    await callback.message.edit_text("📝 Promo kod yuboring:")
+    await callback.message.edit_text("📝 Promo kod yuboring:", reply_markup=create_cancel_inline())
     await state.set_state(AdminStates.waiting_for_promo_code)
     await callback.answer()
 
@@ -495,7 +640,7 @@ async def add_admin_prompt(callback: CallbackQuery, state: FSMContext):
         await callback.answer("❌ Faqat super admin!", show_alert=True)
         return
     
-    await callback.message.edit_text("📝 Admin ID raqamini kiriting:")
+    await callback.message.edit_text("📝 Admin ID raqamini kiriting:", reply_markup=create_cancel_inline())
     await state.set_state(AdminStates.waiting_for_new_admin_id)
     await callback.answer()
 
@@ -517,7 +662,7 @@ async def remove_admin_prompt(callback: CallbackQuery, state: FSMContext):
         await callback.answer("❌ Faqat super admin!", show_alert=True)
         return
     
-    await callback.message.edit_text("📝 O'chiriladigan admin ID:")
+    await callback.message.edit_text("📝 O'chiriladigan admin ID:", reply_markup=create_cancel_inline())
     await state.set_state(AdminStates.waiting_for_remove_admin_id)
     await callback.answer()
 
@@ -538,7 +683,7 @@ async def broadcast_prompt(callback: CallbackQuery, state: FSMContext):
         await callback.answer("❌ Ruxsat yo'q!", show_alert=True)
         return
     
-    await callback.message.edit_text("📢 Xabarni kiriting:")
+    await callback.message.edit_text("📢 Xabarni kiriting:", reply_markup=create_cancel_inline())
     await state.set_state(AdminStates.waiting_for_broadcast_message)
     await callback.answer()
 
@@ -574,6 +719,116 @@ async def back_to_admin(callback: CallbackQuery, state: FSMContext):
     await callback.message.edit_text("👮 <b>Admin Panel</b>", reply_markup=menu, parse_mode=ParseMode.HTML)
     await callback.answer()
 
+# ==================== KANALLAR BOSHQARUVI ====================
+
+@router.callback_query(F.data == "manage_channels")
+async def manage_channels_menu(callback: CallbackQuery):
+    user_id = callback.from_user.id
+    if user_id != int(os.getenv("ADMIN_ID")) and not await db.is_admin(user_id):
+        await callback.answer("❌ Ruxsat yo'q!", show_alert=True)
+        return
+        
+    builder = InlineKeyboardBuilder()
+    builder.button(text="➕ Kanal qo'shish", callback_data="add_channel")
+    builder.button(text="📋 Kanallar ro'yxati", callback_data="channels_list")
+    builder.button(text="⬅️ Ortga", callback_data="back_to_admin")
+    builder.adjust(2, 1)
+    await callback.message.edit_text("📢 <b>Majburiy kanallar boshqaruvi</b>", reply_markup=builder.as_markup(), parse_mode=ParseMode.HTML)
+    await callback.answer()
+
+@router.callback_query(F.data == "channels_list")
+async def channels_list_menu(callback: CallbackQuery):
+    channels = await db.get_mandatory_channels()
+    if not channels:
+        text = "📭 <b>Majburiy kanallar yo'q.</b>"
+        builder = InlineKeyboardBuilder()
+        builder.button(text="⬅️ Ortga", callback_data="manage_channels")
+        await callback.message.edit_text(text, reply_markup=builder.as_markup(), parse_mode=ParseMode.HTML)
+        return
+        
+    builder = InlineKeyboardBuilder()
+    text = "📋 <b>Majburiy kanallar:</b>\n\n"
+    for ch in channels:
+        req_text = "(Zayavka)" if ch['is_request_based'] else "(Ochiq)"
+        text += f"• <a href='{ch['url']}'>{ch['title']}</a> {req_text} - ID: <code>{ch['channel_id']}</code>\n"
+        builder.button(text=f"🗑 {ch['title'][:10]}", callback_data=f"del_channel_{ch['channel_id']}")
+    
+    builder.button(text="⬅️ Ortga", callback_data="manage_channels")
+    builder.adjust(2)
+    await callback.message.edit_text(text, reply_markup=builder.as_markup(), parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+
+@router.callback_query(F.data.startswith("del_channel_"))
+async def del_channel(callback: CallbackQuery):
+    ch_id = int(callback.data.replace("del_channel_", ""))
+    await db.remove_mandatory_channel(ch_id)
+    await callback.answer("✅ Kanal o'chirildi!", show_alert=True)
+    await channels_list_menu(callback)
+
+@router.callback_query(F.data == "add_channel")
+async def add_channel_start(callback: CallbackQuery, state: FSMContext):
+    await callback.message.edit_text("📝 <b>Kanal qo'shish:</b>\n\nIltimos, botni kanalga admin qiling. So'ngra kanaldan istalgan xabarni shu yerga forward qiling yoki kanal username'ini (masalan, <code>@kanalim</code>) yuboring:", reply_markup=create_cancel_inline())
+    await state.set_state(AdminStates.waiting_for_channel_forward)
+    await callback.answer()
+
+@router.message(AdminStates.waiting_for_channel_forward)
+async def process_channel_forward(message: Message, state: FSMContext, bot: Bot):
+    channel_id = None
+    title = None
+    
+    if message.forward_from_chat:
+        channel_id = message.forward_from_chat.id
+        title = message.forward_from_chat.title
+    elif message.text and message.text.startswith("@"):
+        try:
+            chat = await bot.get_chat(message.text.strip())
+            channel_id = chat.id
+            title = chat.title or message.text.strip()
+        except Exception:
+            await message.answer("❌ Kanal topilmadi yoki bot u kanalda admin emas. Manzilni to'g'ri kiritganingizga ishonch hosil qiling va qayta urinib ko'ring:")
+            return
+    else:
+        await message.answer("❌ Noto'g'ri format. Iltimos kanaldan xabar forward qiling yoki <code>@kanal</code> ko'rinishida yuboring:")
+        return
+        
+    await state.update_data(new_channel_id=channel_id, new_channel_title=title)
+    
+    builder = InlineKeyboardBuilder()
+    builder.button(text="Ochiq kanal (Oddiy)", callback_data="ctype_public")
+    builder.button(text="Zayavka kanal", callback_data="ctype_request")
+    builder.button(text="❌ Bekor qilish", callback_data="cancel_action")
+    builder.adjust(1)
+    
+    await message.answer(f"✅ Kanal aniqlandi: <b>{title}</b>\n\nKanal turini tanlang:", reply_markup=builder.as_markup(), parse_mode=ParseMode.HTML)
+    await state.set_state(AdminStates.waiting_for_channel_type)
+
+@router.callback_query(AdminStates.waiting_for_channel_type)
+async def process_channel_type(callback: CallbackQuery, state: FSMContext):
+    is_request = (callback.data == "ctype_request")
+    await state.update_data(new_channel_req=is_request)
+    
+    await callback.message.edit_text("🔗 Endi kanalning havolasini (linkini) yuboring:\n\nMasalan: <i>https://t.me/kanal_linki</i>", reply_markup=create_cancel_inline())
+    await state.set_state(AdminStates.waiting_for_channel_link)
+    await callback.answer()
+
+@router.message(AdminStates.waiting_for_channel_link)
+async def process_channel_link(message: Message, state: FSMContext):
+    url = message.text.strip()
+    if not url.startswith("http"):
+        await message.answer("❌ Noto'g'ri havola. Iltimos, havola yuboring (http... bilan boshlansin):")
+        return
+        
+    data = await state.get_data()
+    channel_id = data.get("new_channel_id")
+    title = data.get("new_channel_title")
+    is_req = data.get("new_channel_req")
+    
+    res = await db.add_mandatory_channel(channel_id, title, url, is_req)
+    if res:
+        await message.answer(f"✅ <b>{title}</b> kanali muvaffaqiyatli qo'shildi!", reply_markup=create_admin_menu())
+    else:
+        await message.answer("❌ Xatolik yuz berdi.", reply_markup=create_admin_menu())
+    await state.clear()
+
 # ==================== BOT ISHGA TUSHIRISH ====================
 
 async def main():
@@ -591,6 +846,8 @@ async def main():
         default=DefaultBotProperties(parse_mode=ParseMode.HTML)
     )
     dp = Dispatcher()
+    dp.message.middleware(SubscriptionMiddleware())
+    dp.callback_query.middleware(SubscriptionMiddleware())
     dp.include_router(router)
     
     logger.info("Bot ishga tushdi!")
